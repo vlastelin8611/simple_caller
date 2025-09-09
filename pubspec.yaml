@@ -1,0 +1,67 @@
+name: ytalk
+description: A local network messenger with P2P architecture
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  
+  # State management
+  provider: ^6.1.1
+  
+  # Local storage
+  sqflite: ^2.3.0
+  sqflite_common_ffi: ^2.3.0
+  path_provider: ^2.1.1
+  shared_preferences: ^2.2.2
+  
+  # Networking
+  dio: ^5.4.0
+  
+  # WebRTC
+  flutter_webrtc: ^0.9.48
+  
+  # QR codes
+  qr_flutter: ^4.1.0
+  qr_code_scanner: ^1.0.1
+  
+  # Network discovery
+  network_info_plus: ^5.0.1
+  
+  # UUID generation
+  uuid: ^4.2.1
+  
+  # JSON serialization
+  json_annotation: ^4.8.1
+  
+  # Local notifications
+  flutter_local_notifications: ^16.3.2
+  
+  # Audio for notifications
+  audioplayers: ^5.2.1
+  
+  # UI components
+  cupertino_icons: ^1.0.2
+  
+  # Internationalization
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  json_serializable: ^6.7.1
+  build_runner: ^2.4.7
+
+flutter:
+  uses-material-design: true
+  generate: true
+  
+  assets:
+    - assets/sounds/

@@ -1,0 +1,14 @@
+# Sound Files Placeholder
+
+This directory is for sound files. You can add your own sound files here:
+
+- message.wav - New message notification
+- incoming_call.wav - Incoming call ringtone  
+- outgoing_call.wav - Outgoing call tone
+- call_end.wav - Call ended sound
+- user_online.wav - User comes online
+- user_offline.wav - User goes offline  
+- message_sent.wav - Message sent confirmation
+- error.wav - Error notification
+
+For now, the app will use system-generated tones as fallback.
