@@ -1,0 +1,545 @@
+
+# AUDIT_and_FIXES.txt
+
+## 0) Резюме
+
+Вы загрузили проект LAN-мессенджера (Flutter/Dart) с P2P-компонентами, локальным WebSocket-сигналингом и SQLite. Сейчас наблюдаются проблемы:
+
+- Дублирование чатов «один-на-один» и сообщений.
+- Не работают аудио/видео-звонки и демонстрация экрана.
+- Нет отправки вложений (фото/видео/документы/GIF).
+- Групповые чаты не появляются у других участников.
+
+Ниже — точечная диагностика причин **по коду** и **пошаговые правки** с готовыми патчами.
+
+---
+
+## 1) Диагностика (по исходникам)
+
+### 1.1 Дубли чатов и сообщений в «личках»
+
+- Фабрика приватного чата генерирует **случайный** `id` (UUID) и кладёт **только чужого** участника в `participantIds`. Это значит, что у каждого из двух клиентов создаются **два разных** чата с разными `id`, и логика склейки ломается (при первом входящем сообщении часто появляется второй «дубль»). См. фабрику `createPrivate`: она задаёт `id = uuid.v4()` и `participantIds: [participantId]`. 【10†chat.dart†L1-L12】
+- В обработчике входящего сообщения есть попытка «догадаться» ожидаемый `chatId` как `private_${sorted([currentUser.id, senderId])}`, то есть **детерминированный** `id` на основе двух UID. Но фактические чаты создаются **случайными** UUID, поэтому сопоставление часто не срабатывает, и создаётся **новый чат**, а затем появляются дубли сообщений. Фрагмент с `expectedChatId` виден в `ChatProvider.receiveMessage(...)`. 【8†chat_provider.dart†L1-L17】
+
+### 1.2 Групповые чаты не появляются у других
+
+- `createGroupChat(...)` создаёт запись локально и **всегда** стартует локальный signaling-сервер (условие `if (creatorId == creatorId)` тривиально истинно), но **не рассылает приглашения** и **не заполняет** в объекте чата параметры хоста `hostIp/hostPort` — у собеседников просто нет откуда узнать, куда подключаться. 【27†chat_provider.dart†L1-L10】
+- Подключение к группе у клиента привязано к флагам `isGroup && hasHost`: без записанных `hostIp/hostPort` «гость» не коннектится. См. логику открытия чата и подключения к хосту. 【27†chat_provider.dart†L1-L14】
+
+### 1.3 Вызовы (аудио/видео) и демонстрация экрана
+
+- Модуль WebRTC есть, конфиг с Google STUN — в порядке. `getUserMedia()` и `getDisplayMedia()` реализованы (демонстрация экрана подключается заменой видеотрека у всех `RTCRtpSender`). 【42†webrtc_service.dart†L26-L35】【42†webrtc_service.dart†L23-L44】
+- Связка **сигналинга** для вызовов (offer/answer/ICE) частично разведена через `CallProvider` → `NetworkService`, но в транспортном слое не видно законченных отправителей `sendCallOffer/Answer/ICE` для WebSocket-комнаты и/или UDP-проводки — из-за этого звонок «не доезжает». См. подписку на `onCallSignal` и инициализацию, где ожидаются такие события. 【22†call_provider.dart†L7-L14】
+- На стороне WebSocket-сервера событие `join` есть, но маршрутизация «call-offer/answer/ice» не просматривается — входящие данные по вызовам не распределяются по собеседникам. 【27†chat_provider.dart†L1-L13】
+
+### 1.4 Вложения (изображения/видео/документы/GIF)
+
+- В `ChatInput` есть заготовка для прикреплений («coming soon»), но действий пока нет. 【16†chat_input.dart†L1-L7】
+- В БД сейчас хранятся только текстовые поля (`roomId/author/text/timestamp`) — вложения и их метаданные не предусмотрены. Подтверждено и спецификацией/проверками. 【42†technical_specification.txt†L15-L16】
+
+---
+
+## 2) Правки (пошагово, с кодом)
+
+### 2.1 Починить «лички»: **детерминированный** `chatId` + два участника
+
+**Цель:** один и тот же `chatId` у обоих клиентов и корректная идентификация пары.
+
+1) **Модель `Chat`:**
+
+- Добавьте фабрику с детерминированным идентификатором:
+
+```dart
+// lib/models/chat.dart
+static Chat createPrivateDeterministic({
+  required String myId,
+  required String otherId,
+}) {
+  final ids = [myId, otherId]..sort();
+  final deterministicId = 'private_${ids.join('_')}';
+  return Chat(
+    id: deterministicId,
+    name: 'Private Chat',
+    participantIds: ids,
+    isPrivate: true,
+    isGroup: false,
+    hasHost: false,
+    hostIp: null,
+    hostPort: null,
+  );
+}
+```
+
+> Почему это нужно: сейчас `createPrivate(...)` генерирует UUID и сохраняет только **другого** участника — это и порождает дубли. 【10†chat.dart†L1-L12】
+
+2) **Создание приватного чата:**
+
+- В `ChatProvider.createPrivateChat(...)` используйте новую фабрику:
+
+```dart
+final chat = Chat.createPrivateDeterministic(
+  myId: currentUser.id,
+  otherId: participant.id,
+);
+```
+
+3) **Приём входящего сообщения:**
+
+- В `receiveMessage(...)` **удалите** костыль с `expectedChatId` (или используйте ровно тот же алгоритм детерминированного `id`) и ищите чат по **множеству участников**:
+
+```dart
+final expectedId = 'private_${([currentUser.id, senderId]..sort()).join('_')}';
+var chat = _chats.firstWhere(
+  (c) => c.id == expectedId && c.isPrivate,
+  orElse: () => Chat(
+    id: expectedId,
+    name: 'Private Chat',
+    participantIds: [currentUser.id, senderId]..sort(),
+    isPrivate: true,
+    isGroup: false,
+    hasHost: false,
+  ),
+);
+```
+
+> Сейчас код пытается «угадать» `expectedChatId`, но реально созданные чаты — UUID; из-за несоответствия и появляется второй чат. 【8†chat_provider.dart†L1-L17】
+
+4) **(Опционально) Миграция БД, чтобы схлопнуть существующие дубли:**
+
+- Пробежать по приватным чатам, пересчитать детерминированный `id`, обновить `messages.roomId`. (см. миграцию в отчёте.)
+
+---
+
+### 2.2 Группы: авто-инвайт в LAN и корректный «хост»
+
+**Цель:** когда создали группу — она сама появляется у приглашённых, и клиенты знают, куда подключаться.
+
+1) **После старта signaling-сервера** у создателя **заполнить** `hostIp/hostPort` в объекте чата и **сохранить**:
+
+```dart
+// ChatProvider.createGroupChat(...)
+final started = await _networkService.startSignalingServer(chat.id);
+if (started) {
+  final hostIp = await _networkService.localIpAddress;
+  final wsPort = _networkService.signalingPort;
+  final updated = chat.copyWith(
+    hasHost: true,
+    hostIp: hostIp,
+    hostPort: wsPort,
+  );
+  await _db.updateChat(updated);
+  _replaceChatInMemory(updated);
+}
+```
+
+> Сейчас сервер стартует, а `hostIp/hostPort` в чате пустые — гости не знают адрес. Логика соединения к хосту опирается на `hasHost`. 【27†chat_provider.dart†L1-L14】
+
+2) **Рассылка приглашений («group_invite») всем участникам по LAN (UDP)**:
+
+- В `NetworkService` добавьте метод отправки инвайтов и обработчик их получения. И см. детальный код в отчёте.
+
+> UDP-приёмник уже слушает и разбирает JSON-пакеты разных типов (`discovery`, `private_message`) — расширяем тем же путём. 【27†chat_provider.dart†L1-L13】
+
+3) **Вызывать рассылку** сразу после `updateChat(...)` для добавленных участников группы.
+
+---
+
+### 2.3 Вызовы и демонстрация экрана: довести сигналинг
+
+**Цель:** связать `WebRTCService` ↔ `CallProvider` ↔ `NetworkService` и протащить offer/answer/ICE по WebSocket-комнате.
+
+1) **Отправители сигналов в `NetworkService`** (через WebSocket): реализовать `sendCallOffer`, `sendCallAnswer`, `sendIceCandidate`. См. образец кода.
+
+2) **Роутинг на стороне сервера** (встроенный WS-сервер в `startSignalingServer(...)`): добавить обработку `call-offer`, `call-answer`, `ice-candidate` и ретрансляцию на нужного участника по его `to`.
+
+> Сейчас есть обработка `join`, но роутинга «call-offer/answer/ice» не видно — без этого вызов «не доезжает». 【27†chat_provider.dart†L1-L13】
+
+3) **Подписка в `CallProvider`** уже настроена — важно, чтобы `NetworkService.onCallSignal` действительно получал события.
+
+4) **Демонстрация экрана** работает; убедитесь, что у приложения есть разрешения. 【42†webrtc_service.dart†L26-L35】【42†webrtc_service.dart†L23-L44】
+
+---
+
+### 2.4 Вложения: минимальный протокол + UI
+
+**Цель:** уметь пересылать файлы «из коробки», без сторонних платных сервисов.
+
+1) **pubspec.yaml**: добавить `file_picker` и `mime`.
+
+2) **UI (`ChatInput`)**: включить кнопку скрепки, и вызвать диалог выбора файла (`FilePicker.platform.pickFiles`). Прокинуть выбранный файл в `sendAttachment`.
+
+3) **Протокол отправки**: для небольших файлов можно отправлять base64 одним сообщением; для больших — чанками. (Пример кода в отчёте.)
+
+4) **БД**: добавить колонку `kind` (text/attachment) и `payload` (JSON метаданные). Уникальный индекс `uid` для дедупликации.
+
+5) **Рендер в `MessageBubble`**: отображать превью (для изображений), кнопку «Скачать».
+
+> Сейчас в `ChatInput` прикрепления помечены «coming soon», и в БД нет полей — поэтому прикрепить нельзя. 【16†chat_input.dart†L1-L7】【42†technical_specification.txt†L15-L16】
+
+---
+
+### 2.5 Дедупликация сообщений (страховка)
+
+- Добавьте `uid` к каждому сообщению и UNIQUE-индекс в SQLite. При вставке, если уже есть запись с таким `uid` — игнорировать.
+
+---
+
+## 3) Чек-лист тестирования после правок
+
+1) **Приватные чаты:** A добавляет B, пишут друг другу **в разные стороны** → чат **не дублируется**, история общая.
+2) **Группы:** A создаёт группу (A,B,C), у B и C чат появляется сам; при открытии — авто-коннект к хосту; сообщения ходят.
+3) **Вызовы:**
+   - 1:1 аудио и видео — коннект, звук/картинка; разворот экрана на Android/Windows/Linux.
+   - Групповой вызов на 3–5 участников (mesh) — все видят/слышат.
+   - Демонстрация экрана — включается/выключается, после стопа — возврат на камеру.
+4) **Вложения:**
+   - Отправка PNG/JPG/PDF, маленьких и больших (чанки), сохранение и открытие.
+5) **Пограничные случаи:**
+   - Перезапуск приложения у создателя группы: `hostIp/hostPort` валидны; новые участники тоже подключаются.
+   - Сеть с переменным IP: повторная отправка инвайта при изменении адреса.
+
+---
+
+## 4) Ссылки на места в коде, которые мы меняем/опираемся
+
+- Приватные чаты сейчас создаются с UUID и одиночным `participantId`. 【10†chat.dart†L1-L12】
+- Входящие сообщения пытаются сопоставить чат по «ожидаемому» детерминированному `id`, который не совпадает с фактическим UUID. 【8†chat_provider.dart†L1-L17】
+- Подключение к группе зависит от наличия `hostIp/hostPort` и `hasHost`. 【27†chat_provider.dart†L1-L14】
+- Встроенный WS-сервер обрабатывает `join`, но нет роутинга `call-offer/answer/ice`. 【27†chat_provider.dart†L1-L13】
+- Экран/медиа в WebRTC реализованы. 【42†webrtc_service.dart†L26-L35】【42†webrtc_service.dart†L23-L44】
+- В прикреплениях — заглушка «coming soon». 【16†chat_input.dart†L1-L7】
+- В БД — текстовая схема сообщений. 【42†technical_specification.txt†L15-L16】
+
+---
+
+## 5) Что именно коммитить (краткий план)
+
+1. `lib/models/chat.dart`: добавить `createPrivateDeterministic(...)`.  
+2. `lib/providers/chat_provider.dart`: использовать детерминированный `id` в создании приватки и в `receiveMessage(...)`; убрать костыли.  
+3. `lib/services/network_service.dart`:  
+   - Хранить `signalingPort`, вернуть/отдавать `localIpAddress`.  
+   - Добавить `sendGroupInvite(...)` и обработчик `group_invite`.  
+   - Добавить `sendCallOffer/Answer/ICE` и роутинг этих событий в WS-сервере.  
+4. `lib/widgets/chat_input.dart`, `lib/providers/chat_provider.dart`: добавить UI и обработку отправки вложений.  
+5. `lib/services/database_service.dart`: миграции (`messages.kind/payload`, `messages.uid`, уникальные индексы).  
+6. Тесты/проверочные сценарии из чек-листа.
+
+---
+
+## 6) Дополнительно (производительность и UX)
+
+- В групповых вызовах >5 людей лучше **отключать** камеру по умолчанию у присоединившихся и включать по запросу — mesh быстро упирается в CPU/сеть.  
+- Для вложений можно добавить **миниатюры** и ленивую загрузку.  
+- Для LAN-поиска участников кешируйте последнее «видели онлайн» (last seen) и подсвечивайте «онлайн/оффлайн».  
+- Логи WebRTC (`RTCPeerConnection.getStats()`) пишите в файл — помогает при отладке.
+
+---
+
+Если хотите, я подготовлю минимальный pull-request с указанными изменениями (по шагам сверху) или начну с того, что схлопну дубли приватных чатов миграцией и включу инвайты в группы.
+еще раз информация но по другому:
+1) Диагностика (по исходникам)
+1.1 Дубли чатов и сообщений в «личках»
+
+Фабрика приватного чата генерирует случайный id (UUID) и кладёт только чужого участника в participantIds. Это значит, что у каждого из двух клиентов создаются два разных чата с разными id, и логика склейки ломается (при первом входящем сообщении часто появляется второй «дубль»). См. фабрику createPrivate: она задаёт id = uuid.v4() и participantIds: [participantId].
+В обработчике входящего сообщения есть попытка «догадаться» ожидаемый chatId как private_${sorted([currentUser.id, senderId])}, то есть детерминированный id на основе двух UID. Но фактические чаты создаются случайными UUID, поэтому сопоставление часто не срабатывает, и создаётся новый чат, а затем появляются дубли сообщений. Фрагмент с expectedChatId виден в ChatProvider.receiveMessage(...).
+Групповые чаты не появляются у других
+
+createGroupChat(...) создаёт запись локально и всегда стартует локальный signaling-сервер (условие if (creatorId == creatorId) тривиально истинно), но не рассылает приглашения и не заполняет в объекте чата параметры хоста hostIp/hostPort — у собеседников просто нет откуда узнать, куда подключаться.
+Подключение к группе у клиента привязано к флагам isGroup && hasHost: без записанных hostIp/hostPort «гость» не коннектится. См. логику открытия чата и подключения к хосту.
+
+Вызовы (аудио/видео) и демонстрация экрана
+
+Модуль WebRTC есть, конфиг с Google STUN — в порядке. getUserMedia() и getDisplayMedia() реализованы (демонстрация экрана подключается заменой видеотрека у всех RTCRtpSender).
+Связка сигналинга для вызовов (offer/answer/ICE) частично разведена через CallProvider → NetworkService, но в транспортном слое не видно законченных отправителей sendCallOffer/Answer/ICE для WebSocket-комнаты и/или UDP-проводки — из-за этого звонок «не доезжает». См. подписку на onCallSignal и инициализацию, где ожидаются такие события.
+На стороне WebSocket-сервера событие join есть, но маршрутизация «call-offer/answer/ice» не просматривается — входящие данные по вызовам не распределяются по собеседникам.
+Вложения (изображения/видео/документы/GIF)
+
+В ChatInput есть заготовка для прикреплений («coming soon»), но действий пока нет.
+В БД сейчас хранятся только текстовые поля (roomId/author/text/timestamp) — вложения и их метаданные не предусмотрены. Подтверждено и спецификацией/проверками.
+2) Правки (пошагово, с кодом)
+2.1 Починить «лички»: детерминированный chatId + два участника
+
+Цель: один и тот же chatId у обоих клиентов и корректная идентификация пары.
+
+Модель Chat:
+
+Добавьте фабрику с детерминированным идентификатором:
+// lib/models/chat.dart
+static Chat createPrivateDeterministic({
+  required String myId,
+  required String otherId,
+}) {
+  final ids = [myId, otherId]..sort();
+  final deterministicId = 'private_${ids.join('_')}';
+  return Chat(
+    id: deterministicId,
+    name: 'Private Chat',
+    participantIds: ids,          // ОБА участника
+    isPrivate: true,
+    isGroup: false,
+    hasHost: false,
+    hostIp: null,
+    hostPort: null,
+  );
+}
+Почему это нужно: сейчас createPrivate(...) генерирует UUID и сохраняет только другого участника — это и порождает дубли.
+Создание приватного чата:
+
+В ChatProvider.createPrivateChat(...) используйте новую фабрику:
+final chat = Chat.createPrivateDeterministic(
+  myId: currentUser.id,
+  otherId: participant.id,
+);
+Приём входящего сообщения:
+
+В receiveMessage(...) удалите костыль с expectedChatId (или используйте ровно тот же алгоритм детерминированного id) и ищите чат по множество участников:
+final expectedId = 'private_${([currentUser.id, senderId]..sort()).join('_')}';
+var chat = _chats.firstWhere(
+  (c) => c.id == expectedId && c.isPrivate,
+  orElse: () => Chat(
+    id: expectedId,
+    name: 'Private Chat',
+    participantIds: [currentUser.id, senderId]..sort(),
+    isPrivate: true,
+    isGroup: false,
+    hasHost: false,
+  ),
+);
+
+Сейчас код пытается «угадать» expectedChatId, но реально созданные чаты — UUID; из-за несоответствия и появляется второй чат.
+(Опционально) Миграция БД, чтобы схлопнуть существующие дубли:
+
+Пробежать по приватным чатам, пересчитать детерминированный id, обновить messages.roomId. В одном апдейте:
+-- Псевдокод миграции (в Dart через batch)
+-- 1) собрать пары участник<->текущий_пользователь
+-- 2) вычислить deterministic_id
+-- 3) UPDATE chats SET id = deterministic_id, participantIds = 'a,b'
+-- 4) UPDATE messages SET roomId = deterministic_id WHERE roomId IN (старые id)
+Добавьте UNIQUE на id чата и (для подстраховки) на ('private', deterministic_pair_key) если введёте дополнительную колонку pairKey.
+2.2 Группы: авто-инвайт в LAN и корректный «хост»
+
+Цель: когда создали группу — она сама появляется у приглашённых, и клиенты знают, куда подключаться.
+
+После старта signaling-сервера у создателя заполнить hostIp/hostPort в объекте чата и сохранить:
+// ChatProvider.createGroupChat(...)
+final started = await _networkService.startSignalingServer(chat.id);
+if (started) {
+  final hostIp = await _networkService.localIpAddress;
+  final wsPort = _networkService.signalingPort; // сохраните порт в сервисе
+  final updated = chat.copyWith(
+    hasHost: true,
+    hostIp: hostIp,
+    hostPort: wsPort,
+  );
+  await _db.updateChat(updated);
+  _replaceChatInMemory(updated);
+}
+Сейчас сервер стартует, а hostIp/hostPort в чате пустые — гости не знают адрес. Логика соединения к хосту опирается на hasHost.
+Рассылка приглашений («group_invite») всем участникам по LAN (UDP):
+
+В NetworkService добавьте метод:
+Future<void> sendGroupInvite(Chat chat, List<User> targets) async {
+  final invite = json.encode({
+    'type': 'group_invite',
+    'chatId': chat.id,
+    'name': chat.name,
+    'hostIp': chat.hostIp,
+    'hostPort': chat.hostPort,
+    'participants': chat.participantIds,
+    'timestamp': DateTime.now().toIso8601String(),
+  });
+  for (final u in targets) {
+    if (u.ipAddress != null) {
+      discoverySocket.send(
+        utf8.encode(invite),
+        InternetAddress(u.ipAddress!),
+        _discoveryPort,
+      );
+    }
+  }
+}
+И обработчик входящего инвайта:
+if (data['type'] == 'group_invite') {
+  final chat = Chat(
+    id: data['chatId'],
+    name: data['name'],
+    participantIds: List<String>.from(data['participants']),
+    isPrivate: false,
+    isGroup: true,
+    hasHost: true,
+    hostIp: data['hostIp'],
+    hostPort: data['hostPort'],
+  );
+  await _db.insertOrUpdateChat(chat);
+  // Можно тут же autoconnect:
+  await connectToChat(chat.hostIp!, chat.hostPort!, chat.id, currentUserId);
+}
+UDP-приёмник уже слушает и разбирает JSON-пакеты разных типов (discovery, private_message) — расширяем тем же путём.
+Вызывать рассылку сразу после updateChat(...) для добавленных участников группы.
+2.3 Вызовы и демонстрация экрана: довести сигналинг
+
+Цель: связать WebRTCService ↔ CallProvider ↔ NetworkService и протащить offer/answer/ICE по WebSocket-комнате.
+
+Отправители сигналов в NetworkService (через WebSocket):
+// Пример для группы: отправка в комнату конкретному userId
+Future<void> sendCallOffer(String roomId, String toUserId, Map<String, dynamic> sdp) async {
+  _chatWebSocket?.add(json.encode({
+    'type': 'call-offer',
+    'room': roomId,
+    'to': toUserId,
+    'sdp': sdp,
+    'timestamp': DateTime.now().toIso8601String(),
+  }));
+}
+
+// Аналогично: sendCallAnswer(...), sendIceCandidate(...)
+Роутинг на стороне сервера (встроенный WS-сервер в startSignalingServer(...)):
+
+Добавьте обработчики call-offer, call-answer, ice-candidate и ретрансляцию по участнику to:
+// в onMessage вебсокета:
+final msg = json.decode(data);
+switch (msg['type']) {
+  case 'call-offer':
+  case 'call-answer':
+  case 'ice-candidate':
+    final to = msg['to'];
+    // найти подключенный WebSocket этого участника (по карте userId -> socket)
+    final target = _roomSockets[roomId]?.firstWhere((c) => c.userId == to, orElse: () => null);
+    target?.socket.add(data);
+    break;
+  // ...
+}
+Сейчас есть обработка join, но роутинга «call-offer/answer/ice» не видно — без этого вызов «не доезжает».
+Подписка в CallProvider уже настроена — оставьте логику как есть; важно, чтобы NetworkService.onCallSignal действительно получал эти типы и звал handleOffer/handleAnswer/handleIce.
+Демонстрация экрана уже реализована правильно (замена видеотрека на всех пирах). При ошибках — выводится Failed to start screen sharing.
+Проверьте системные разрешения (Windows/Linux) и запустите в релизном билде — отладочный режим иногда ограничивает захват.
+
+2.4 Вложения: минимальный протокол + UI
+
+Цель: уметь пересылать файлы «из коробки», без сторонних платных сервисов, по LAN/WebSocket.
+
+pubspec.yaml — добавить:
+dependencies:
+  file_picker: ^8.0.0
+  mime: ^1.0.4
+UI (ChatInput) — кнопку скрепки и выбор файла:
+// lib/widgets/chat_input.dart
+IconButton(
+  icon: const Icon(Icons.attach_file),
+  onPressed: () async {
+    final res = await FilePicker.platform.pickFiles(withReadStream: true);
+    if (res == null) return;
+    final file = res.files.single;
+    widget.onSendAttachment?.call(file); // прокиньте колбэк наверх
+  },
+),
+Протокол отправки (WebSocket, с чанками):
+
+Для файлов ≤ 1–2 МБ можно отправить одним сообщением (base64).
+
+Для больших — разбить на чанки, например по 64 КБ.
+// Отправка чанков
+Future<void> sendFile(String roomId, PlatformFile f) async {
+  final id = const Uuid().v4();
+  final total = (f.size / chunkSize).ceil();
+  final stream = f.readStream!;
+  int seq = 0;
+  await for (final bytes in stream) {
+    _chatWebSocket?.add(json.encode({
+      'type': 'file_chunk',
+      'room': roomId,
+      'fileId': id,
+      'name': f.name,
+      'mime': lookupMimeType(f.name),
+      'seq': seq++,
+      'total': total,
+      'data': base64Encode(bytes),
+    }));
+  }
+  // финализатор (опционально)
+  _chatWebSocket?.add(json.encode({'type': 'file_done', 'room': roomId, 'fileId': id}));
+}
+На приёме собираем чанки в буфер (по fileId), по завершении — сохраняем в appDir/files/ и пушим в список сообщений со спец-типом attachment.
+
+БД — добавить таблицу/поля для вложений (или хранить как сообщения с kind='attachment' и payload):
+ALTER TABLE messages ADD COLUMN kind TEXT DEFAULT 'text';
+ALTER TABLE messages ADD COLUMN payload TEXT; -- JSON с метаданными файла
+ендер — в MessageBubble рендерить превью (картинки), кнопку «Скачать/Открыть».
+
+Сейчас в ChatInput прикрепления помечены «coming soon», и в БД нет полей — поэтому прикрепить нельзя.
+Дедупликация сообщений (страховка)
+
+На всякий случай защитимся на уровне БД от повторной вставки одного и того же пакета:
+
+Добавьте messageUid (например, uuid/v7) в каждое исходящее/входящее сообщение и UNIQUE-индекс:
+ALTER TABLE messages ADD COLUMN uid TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_uid ON messages(uid);
+При приёме — если INSERT падает по уникальному индексу, значит дубликат.
+
+3) Чек-лист тестирования после правок
+
+Приватные чаты:
+
+A добавляет B, пишут друг другу в разные стороны → чат не дублируется, история общая.
+
+Группы:
+
+A создаёт группу (A,B,C), у B и C чат появляется сам; при открытии — авто-коннект к хосту; сообщения ходят.
+
+Вызовы:
+
+1:1 аудио и видео — коннект, звук/картинка; разворот экрана на Android/Windows/Linux.
+
+Групповой вызов на 3–5 участников (mesh) — все видят/слышат.
+
+Демонстрация экрана — включается/выключается, после стопа — возврат на камеру.
+
+Вложения:
+
+Отправка PNG/JPG/PDF, маленьких и больших (с чанками), сохранение и открытие.
+
+Пограничные случаи:
+
+Перезапуск приложения у создателя группы: hostIp/hostPort валидны; новые участники тоже подключаются.
+
+Сеть с переменным IP: повторная отправка инвайта при изменении адреса.
+Что именно коммитить (краткий план)
+
+lib/models/chat.dart: добавить createPrivateDeterministic(...).
+
+lib/providers/chat_provider.dart: использовать детерминированный id в создании приватки и в receiveMessage(...); убрать костыли.
+
+lib/services/network_service.dart:
+
+Хранить signalingPort, вернуть/отдавать localIpAddress.
+
+Добавить sendGroupInvite(...) и обработчик group_invite.
+
+Добавить sendCallOffer/Answer/ICE и роутинг этих событий в WS-сервере.
+
+lib/widgets/chat_input.dart, lib/providers/chat_provider.dart: добавить UI и обработку отправки вложений.
+
+lib/services/database_service.dart: миграции (messages.kind/payload, messages.uid, уникальные индексы).
+
+Тесты/проверочные сценарии из чек-листа.
+
+6) Дополнительно (производительность и UX)
+
+В групповых вызовах >5 людей лучше отключать камеру по умолчанию у присоединившихся и включать по запросу — mesh быстро упирается в CPU/сеть.
+
+Для вложений можно добавить миниатюры и ленивую загрузку.
+
+Для LAN-поиска участников кешируйте последнее «видели онлайн» (last seen) и подсвечивайте «онлайн/оффлайн».
+
+Логи WebRTC (RTCPeerConnection.getStats()) пишите в файл, сильно помогает при отладке.
+
+
+
+
+
+
+
+
+
+
+

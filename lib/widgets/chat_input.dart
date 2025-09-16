@@ -6,12 +6,14 @@ class ChatInput extends StatefulWidget {
   final TextEditingController controller;
   final VoidCallback onSend;
   final Function(String) onTypingChanged;
+  final Function(String path, String type)? onFileSelected;
 
   const ChatInput({
     super.key,
     required this.controller,
     required this.onSend,
     required this.onTypingChanged,
+    this.onFileSelected,
   });
 
   @override
@@ -83,8 +85,11 @@ class _ChatInputState extends State<ChatInput> {
                     label: 'Photo',
                     onTap: () {
                       Navigator.pop(context);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Photo sharing - coming soon!')),
+                      showDialog(
+                        context: context,
+                        builder: (context) => FilePickerDialog(
+                          onFileSelected: (path, type) => _handleFileAttachment(path, type),
+                        ),
                       );
                     },
                   ),
@@ -93,8 +98,11 @@ class _ChatInputState extends State<ChatInput> {
                     label: 'Video',
                     onTap: () {
                       Navigator.pop(context);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('Video sharing - coming soon!')),
+                      showDialog(
+                        context: context,
+                        builder: (context) => FilePickerDialog(
+                          onFileSelected: (path, type) => _handleFileAttachment(path, type),
+                        ),
                       );
                     },
                   ),
@@ -103,8 +111,11 @@ class _ChatInputState extends State<ChatInput> {
                     label: 'File',
                     onTap: () {
                       Navigator.pop(context);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('File sharing - coming soon!')),
+                      showDialog(
+                        context: context,
+                        builder: (context) => FilePickerDialog(
+                          onFileSelected: (path, type) => _handleFileAttachment(path, type),
+                        ),
                       );
                     },
                   ),
@@ -251,5 +262,11 @@ class _ChatInputState extends State<ChatInput> {
         ),
       ),
     );
+  }
+
+  void _handleFileAttachment(String path, String type) {
+    if (widget.onFileSelected != null) {
+      widget.onFileSelected!(path, type);
+    }
   }
 }

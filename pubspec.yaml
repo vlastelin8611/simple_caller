@@ -18,6 +18,9 @@ dependencies:
   sqflite_common_ffi: ^2.3.0
   path_provider: ^2.1.1
   shared_preferences: ^2.2.2
+  file_picker: ^8.0.0+1
+  image_picker: ^1.0.4
+  mime: ^1.0.4
   
   # Networking
   dio: ^5.4.0

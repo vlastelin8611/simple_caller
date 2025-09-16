@@ -31,7 +31,7 @@ class DatabaseService {
     String path = join(await getDatabasesPath(), 'ytalk.db');
     return await openDatabase(
       path,
-      version: 1,
+      version: 2, // Increased version for uid field
       onCreate: _createTables,
       onUpgrade: _onUpgrade,
     );
@@ -81,6 +81,7 @@ class DatabaseService {
         isDelivered INTEGER NOT NULL DEFAULT 0,
         isRead INTEGER NOT NULL DEFAULT 0,
         metadata TEXT,
+        uid TEXT UNIQUE,
         FOREIGN KEY (roomId) REFERENCES chats (id) ON DELETE CASCADE
       )
     ''');
@@ -88,13 +89,16 @@ class DatabaseService {
     // Create indices for better performance
     await db.execute('CREATE INDEX idx_messages_roomId ON messages(roomId)');
     await db.execute('CREATE INDEX idx_messages_timestamp ON messages(timestamp)');
+    await db.execute('CREATE INDEX idx_messages_uid ON messages(uid)');
     await db.execute('CREATE INDEX idx_chats_lastActivity ON chats(lastActivity DESC)');
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
-    // Handle database upgrades in the future
-    if (oldVersion < newVersion) {
-      // Add migration logic here
+    // Handle database upgrades
+    if (oldVersion < 2 && newVersion >= 2) {
+      // Add uid column to messages table for deduplication
+      await db.execute('ALTER TABLE messages ADD COLUMN uid TEXT');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_messages_uid ON messages(uid)');
     }
   }
 
@@ -204,11 +208,16 @@ class DatabaseService {
   // Message operations
   Future<void> insertMessage(Message message) async {
     final db = await database;
-    await db.insert(
-      'messages',
-      message.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    try {
+      await db.insert(
+        'messages',
+        message.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore, // Ignore duplicates based on uid
+      );
+    } catch (e) {
+      // Log duplicate message attempts but don't fail
+      print('Message with uid ${message.uid} already exists, skipping insert');
+    }
   }
 
   Future<Message?> getMessageById(String id) async {

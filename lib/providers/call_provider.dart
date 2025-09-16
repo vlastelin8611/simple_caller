@@ -41,6 +41,8 @@ class CallProvider extends ChangeNotifier {
   StreamSubscription? _localStreamSubscription;
   StreamSubscription? _remoteStreamsSubscription;
   StreamSubscription? _errorSubscription;
+  StreamSubscription? _callSignalSubscription;
+  
 
   // Getters
   User? get caller => _caller;
@@ -81,12 +83,91 @@ class CallProvider extends ChangeNotifier {
       _remoteStreamsSubscription = _webrtcService.remoteStreamsStream.listen(_onRemoteStreamsChanged);
       _errorSubscription = _webrtcService.errorStream.listen(_onError);
       
+      // Subscribe to WebRTC call signals from NetworkService
+      _callSignalSubscription = _networkService.callSignalReceived.listen((signal) {
+        _handleCallSignal(signal);
+      });
+      
       debugPrint('CallProvider initialized successfully');
     } catch (e) {
       _errorMessage = 'Failed to initialize call service: $e';
       debugPrint('CallProvider initialization error: $e');
       notifyListeners();
     }
+  }
+  
+  void _handleCallSignal(Map<String, dynamic> signal) {
+    debugPrint('✅ CallProvider received signal: ${signal['type']} from ${signal['from']}');
+    debugPrint('📞 Full signal data: $signal');
+    
+    switch (signal['type']) {
+      case 'call-offer':
+        debugPrint('🔄 Processing call-offer...');
+        _handleIncomingCallOffer(signal);
+        break;
+      case 'call-answer':
+        debugPrint('🔄 Processing call-answer...');
+        _handleCallAnswer(signal);
+        break;
+      case 'ice-candidate':
+        debugPrint('🔄 Processing ice-candidate...');
+        _handleIceCandidate(signal);
+        break;
+      case 'call-end':
+        debugPrint('🔄 Processing call-end...');
+        _handleCallEnd(signal);
+        break;
+      default:
+        debugPrint('❓ Unknown signal type: ${signal['type']}');
+    }
+  }
+  
+  void _handleIncomingCallOffer(Map<String, dynamic> signal) {
+    // Handle incoming call offer
+    debugPrint('Handling incoming call offer from ${signal['from']}');
+    if (signal['offer'] != null && signal['from'] != null) {
+      final callType = signal['callType'] == 'video' ? CallType.video : CallType.audio;
+      debugPrint('Call offer details - Type: ${signal['callType']}, Offer: ${signal['offer']}');
+      
+      // For testing - automatically accept calls
+      // In production, this should show incoming call UI
+      _webrtcService.acceptCall(
+        callerId: signal['from'],
+        offer: Map<String, dynamic>.from(signal['offer']),
+        callType: callType,
+      );
+      
+      _callState = CallState.connecting;
+      notifyListeners();
+    }
+  }
+  
+  void _handleCallAnswer(Map<String, dynamic> signal) {
+    // Handle call answer
+    debugPrint('Handling call answer from ${signal['from']}');
+    if (signal['answer'] != null && signal['from'] != null) {
+      _webrtcService.handleAnswer(
+        userId: signal['from'],
+        answer: Map<String, dynamic>.from(signal['answer']),
+      );
+    }
+  }
+  
+  void _handleIceCandidate(Map<String, dynamic> signal) {
+    // Handle ICE candidate
+    debugPrint('Handling ICE candidate from ${signal['from']}');
+    if (signal['candidate'] != null && signal['from'] != null) {
+      _webrtcService.handleIceCandidate(
+        userId: signal['from'],
+        candidate: Map<String, dynamic>.from(signal['candidate']),
+      );
+    }
+  }
+  
+  void _handleCallEnd(Map<String, dynamic> signal) {
+    // Handle call end
+    debugPrint('Handling call end from ${signal['from']}');
+    endCall();
   }
 
   // Start outgoing call
@@ -358,6 +439,7 @@ class CallProvider extends ChangeNotifier {
     );
   }
 
+
   void _handleAnswerCreated(String userId, Map<String, dynamic> answer) {
     debugPrint('Sending call answer to $userId via signaling');
     _networkService.sendCallAnswer(
@@ -443,6 +525,7 @@ class CallProvider extends ChangeNotifier {
     _localStreamSubscription?.cancel();
     _remoteStreamsSubscription?.cancel();
     _errorSubscription?.cancel();
+    _callSignalSubscription?.cancel();
     _webrtcService.dispose();
     
     super.dispose();

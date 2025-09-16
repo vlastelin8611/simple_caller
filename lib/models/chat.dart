@@ -55,6 +55,25 @@ class Chat {
     );
   }
 
+  factory Chat.createPrivateDeterministic({
+    required String myId,
+    required String otherId,
+    required String participantName,
+  }) {
+    final ids = [myId, otherId]..sort();
+    final deterministicId = 'private_${ids.join('_')}';
+    final now = DateTime.now();
+    
+    return Chat(
+      id: deterministicId,
+      name: participantName,
+      type: ChatType.private,
+      participantIds: ids, // ОБА участника!
+      createdAt: now,
+      lastActivity: now,
+    );
+  }
+
   factory Chat.createGroup({
     required String name,
     required List<String> participantIds,

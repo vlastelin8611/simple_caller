@@ -24,6 +24,7 @@ class Message {
   final bool isDelivered;
   final bool isRead;
   final Map<String, dynamic>? metadata;
+  final String? uid;
 
   const Message({
     required this.id,
@@ -36,6 +37,7 @@ class Message {
     this.isDelivered = false,
     this.isRead = false,
     this.metadata,
+    this.uid,
   });
 
   factory Message.create({
@@ -56,6 +58,7 @@ class Message {
       type: type,
       timestamp: DateTime.now(),
       metadata: metadata,
+      uid: uuid.v4(), // Unique ID for deduplication
     );
   }
 
@@ -64,6 +67,7 @@ class Message {
     bool? isDelivered,
     bool? isRead,
     Map<String, dynamic>? metadata,
+    String? uid,
   }) {
     return Message(
       id: id,
@@ -76,6 +80,7 @@ class Message {
       isDelivered: isDelivered ?? this.isDelivered,
       isRead: isRead ?? this.isRead,
       metadata: metadata ?? this.metadata,
+      uid: uid ?? this.uid,
     );
   }
 
@@ -95,6 +100,7 @@ class Message {
       'isDelivered': isDelivered ? 1 : 0,
       'isRead': isRead ? 1 : 0,
       'metadata': metadata != null ? metadata.toString() : null,
+      'uid': uid,
     };
   }
 
@@ -110,6 +116,7 @@ class Message {
       isDelivered: (map['isDelivered'] as int) == 1,
       isRead: (map['isRead'] as int) == 1,
       metadata: map['metadata'] != null ? {} : null, // Simplified for now
+      uid: map['uid'] as String?,
     );
   }
 

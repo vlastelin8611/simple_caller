@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:ytalk/models/message.dart';
 import 'package:ytalk/models/user.dart';
+import 'package:ytalk/models/chat.dart';
 import 'package:ytalk/services/logger_service.dart';
+import 'package:ytalk/services/database_service.dart';
 
 /// Network Service implementing P2P messaging and signaling
 /// 
@@ -38,6 +40,7 @@ class NetworkService {
   Stream<Map<String, dynamic>> get callSignalReceived => _callSignalController.stream;
   
   String? get localIpAddress => _localIpAddress;
+  int get signalingPort => _messagingPort;
   
   // Force refresh IP address
   Future<void> refreshIpAddress() async {
@@ -561,6 +564,22 @@ class NetworkService {
         // Respond to discovery requests
         await logger.debug('NetworkService', 'Received discovery request from ${packet.address.address}');
         await _handleDiscoveryRequest(packet);
+      } else if (data['type'] == 'group_invite') {
+        // Handle group chat invitation
+        await logger.info('NetworkService', '🎉 RECEIVED GROUP INVITE from ${packet.address.address}');
+        await _handleGroupInvite(data);
+      } else if (data['type'] == 'call-offer' || data['type'] == 'call-answer' || data['type'] == 'ice-candidate') {
+        // Handle WebRTC signaling
+        await logger.info('NetworkService', '📞 RECEIVED ${data['type'].toUpperCase()} from ${packet.address.address}');
+        await logger.debug('NetworkService', '📞 WebRTC Signal details: ${json.encode(data)}');
+        
+        // Ensure all required fields are present
+        if (data['from'] == null) {
+          data['from'] = data['fromUser'] ?? 'unknown'; // fallback
+        }
+        
+        _callSignalController.add(data);
+        await logger.info('NetworkService', '📞 WebRTC signal forwarded to CallProvider');
       }
     } catch (e) {
       debugPrint('Error handling discovery packet: $e');
@@ -569,13 +588,67 @@ class NetworkService {
   }
   
   Future<void> _handleDiscoveryRequest(Datagram packet) async {
-    debugPrint('Received discovery request from ${packet.address.address}');
+    await logger.debug('NetworkService', 'Received discovery request from ${packet.address.address}');
     
-    // Auto-respond with our presence if we have a current user
+    // Auto-respond with our presence DIRECTLY to the requester
     if (_currentUser != null) {
-      await announcePresence(_currentUser!);
+      try {
+        final response = {
+          'type': 'discovery_response',
+          'userId': _currentUser!.id,
+          'displayName': _currentUser!.displayName,
+          'port': _messagingPort,
+          'timestamp': DateTime.now().toIso8601String(),
+          'senderIp': _localIpAddress,
+        };
+        
+        final message = utf8.encode(json.encode(response));
+        final result = _discoverySocket?.send(message, packet.address, _discoveryPort);
+        
+        if (result != null && result > 0) {
+          await logger.info('NetworkService', '✅ Sent discovery response directly to ${packet.address.address} (${result} bytes)');
+        } else {
+          await logger.warning('NetworkService', '⚠️ Failed to send discovery response to ${packet.address.address}');
+        }
+      } catch (e) {
+        await logger.error('NetworkService', '❌ Error sending discovery response to ${packet.address.address}: $e');
+      }
     } else {
-      debugPrint('No current user set - cannot respond to discovery request');
+      await logger.warning('NetworkService', '⚠️ No current user set - cannot respond to discovery request');
+    }
+  }
+  
+  Future<void> _handleGroupInvite(Map<String, dynamic> data) async {
+    try {
+      await logger.info('NetworkService', '🎁 Processing group invite for chat: ${data['name']}');
+      
+      // Create chat from invite data
+      final chat = Chat(
+        id: data['chatId'],
+        name: data['name'],
+        type: ChatType.group,
+        participantIds: List<String>.from(data['participants']),
+        creatorId: data['creatorId'],
+        createdAt: DateTime.now(),
+        lastActivity: DateTime.now(),
+        hostIp: data['hostIp'],
+        hostPort: data['hostPort'],
+      );
+      
+      // Save chat to database
+      final db = DatabaseService();
+      await db.insertChat(chat);
+      
+      await logger.info('NetworkService', '✅ Group chat created and saved: ${chat.name}');
+      
+      // Optionally auto-connect to the group chat
+      if (chat.hasHost && chat.hostIp != null && chat.hostPort != null) {
+        await logger.info('NetworkService', '🔌 Auto-connecting to group chat host...');
+        await connectToChat(chat.hostIp!, chat.hostPort!, chat.id);
+      }
+      
+    } catch (e) {
+      await logger.error('NetworkService', '❌ Error handling group invite: $e');
     }
   }
 
@@ -766,6 +839,9 @@ class NetworkService {
       case 'call-offer':
       case 'call-answer':
       case 'ice-candidate':
+        // Handle WebRTC signaling  
+        _handleWebRTCSignaling(message, webSocket, chatId);
+        break;
       case 'call-end':
         // Handle WebRTC signaling
         message['chatId'] = chatId;
@@ -786,6 +862,34 @@ class NetworkService {
     // In a real implementation, we'd keep track of connected clients per chat
     // and broadcast only to relevant participants
     debugPrint('Broadcasting message to chat $chatId: ${message['type']}');
+  }
+
+  void _handleWebRTCSignaling(Map<String, dynamic> message, WebSocket webSocket, String chatId) {
+    try {
+      logger.info('NetworkService', '📞 WebRTC signaling: ${message['type']} for chat: $chatId');
+      
+      // Add chat ID to message
+      message['chatId'] = chatId;
+      
+      // Find target user for direct routing
+      final targetUserId = message['to'];
+      if (targetUserId != null) {
+        logger.debug('NetworkService', '🎯 Routing ${message['type']} to user: $targetUserId');
+        
+        // TODO: Implement proper WebSocket connection tracking per user
+        // For now, broadcast to all connections in the chat room
+        _broadcastToChat(message, chatId);
+      } else {
+        // Broadcast to all participants
+        _broadcastToChat(message, chatId);
+      }
+      
+      // Also emit to call signal controller for local handling
+      _callSignalController.add(message);
+      
+    } catch (e) {
+      logger.error('NetworkService', '❌ Error handling WebRTC signaling: $e');
+    }
   }
 
   // Connect to chat (as participant)
@@ -934,6 +1038,47 @@ class NetworkService {
     }
   }
 
+  // Send group invitations to all participants
+  Future<void> sendGroupInvites(Chat chat, List<User> participants) async {
+    try {
+      await logger.info('NetworkService', '📩 Sending group invites for chat: ${chat.name}');
+      
+      final invite = {
+        'type': 'group_invite',
+        'chatId': chat.id,
+        'name': chat.name,
+        'hostIp': chat.hostIp,
+        'hostPort': chat.hostPort,
+        'participants': chat.participantIds,
+        'creatorId': chat.creatorId,
+        'timestamp': DateTime.now().toIso8601String(),
+      };
+      
+      for (final participant in participants) {
+        if (participant.ipAddress != null) {
+          try {
+            await logger.debug('NetworkService', '📧 Sending invite to: ${participant.displayName} (${participant.ipAddress})');
+            final inviteData = utf8.encode(json.encode(invite));
+            final result = _discoverySocket?.send(
+              inviteData,
+              InternetAddress(participant.ipAddress!),
+              _discoveryPort,
+            );
+            if (result != null && result > 0) {
+              await logger.info('NetworkService', '✅ Group invite sent to ${participant.displayName}');
+            }
+          } catch (e) {
+            await logger.error('NetworkService', '❌ Failed to send invite to ${participant.displayName}: $e');
+          }
+        } else {
+          await logger.warning('NetworkService', '⚠️ No IP address for participant: ${participant.displayName}');
+        }
+      }
+    } catch (e) {
+      await logger.error('NetworkService', '💥 Error sending group invites: $e');
+    }
+  }
+
   // WebRTC signaling methods
   Future<void> sendCallOffer({
     required String chatId,
@@ -942,16 +1087,39 @@ class NetworkService {
     required String callType,
     required String callerId,
   }) async {
+    final signalData = {
+      'type': 'call-offer',
+      'chatId': chatId,
+      'to': targetUserId,
+      'from': _currentUser?.id ?? '',
+      'fromName': _currentUser?.displayName ?? 'Unknown',
+      'callType': callType,
+      'offer': offer,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    };
+
+    // Send via WebSocket for group chats
     if (_chatWebSocket != null) {
-      _sendToChatHost({
-        'type': 'call-offer',
-        'chatId': chatId,
-        'targetUserId': targetUserId,
-        'callerId': callerId,
-        'callType': callType,
-        'data': offer,
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-      });
+      _sendToChatHost(signalData);
+      await logger.info('NetworkService', '📞 Sent call offer via WebSocket to $targetUserId');
+    }
+
+    // Also send via UDP for private chats
+    final recipient = _discoveredUsers[targetUserId];
+    if (recipient?.ipAddress != null) {
+      try {
+        final signalMessage = utf8.encode(json.encode(signalData));
+        final result = _discoverySocket?.send(
+          signalMessage,
+          InternetAddress(recipient!.ipAddress!),
+          _discoveryPort,
+        );
+        if (result != null && result > 0) {
+          await logger.info('NetworkService', '📞 Sent call offer via UDP to $targetUserId (${result} bytes)');
+        }
+      } catch (e) {
+        await logger.error('NetworkService', '❌ Failed to send call offer via UDP: $e');
+      }
     }
   }
 
@@ -960,26 +1128,74 @@ class NetworkService {
     required Map<String, dynamic> answer,
     required String targetUserId,
   }) async {
+    final signalData = {
+      'type': 'call-answer',
+      'chatId': chatId,
+      'to': targetUserId,
+      'from': _currentUser?.id ?? '',
+      'fromName': _currentUser?.displayName ?? 'Unknown',
+      'answer': answer,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    };
+
+    // Send via WebSocket for group chats
     if (_chatWebSocket != null) {
-      _sendToChatHost({
-        'type': 'call-answer',
-        'chatId': chatId,
-        'targetUserId': targetUserId,
-        'data': answer,
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-      });
+      _sendToChatHost(signalData);
+      await logger.info('NetworkService', '📞 Sent call answer via WebSocket to $targetUserId');
+    }
+
+    // Also send via UDP for private chats
+    final recipient = _discoveredUsers[targetUserId];
+    if (recipient?.ipAddress != null) {
+      try {
+        final signalMessage = utf8.encode(json.encode(signalData));
+        final result = _discoverySocket?.send(
+          signalMessage,
+          InternetAddress(recipient!.ipAddress!),
+          _discoveryPort,
+        );
+        if (result != null && result > 0) {
+          await logger.info('NetworkService', '📞 Sent call answer via UDP to $targetUserId (${result} bytes)');
+        }
+      } catch (e) {
+        await logger.error('NetworkService', '❌ Failed to send call answer via UDP: $e');
+      }
     }
   }
 
   Future<void> sendIceCandidate(String chatId, Map<String, dynamic> candidate, String targetUserId) async {
+    final signalData = {
+      'type': 'ice-candidate',
+      'chatId': chatId,
+      'to': targetUserId,
+      'from': _currentUser?.id ?? '',
+      'fromName': _currentUser?.displayName ?? 'Unknown',
+      'candidate': candidate,
+      'timestamp': DateTime.now().millisecondsSinceEpoch,
+    };
+
+    // Send via WebSocket for group chats
     if (_chatWebSocket != null) {
-      _sendToChatHost({
-        'type': 'ice-candidate',
-        'chatId': chatId,
-        'targetUserId': targetUserId,
-        'data': candidate,
-        'timestamp': DateTime.now().millisecondsSinceEpoch,
-      });
+      _sendToChatHost(signalData);
+      await logger.info('NetworkService', '📞 Sent ICE candidate via WebSocket to $targetUserId');
+    }
+
+    // Also send via UDP for private chats
+    final recipient = _discoveredUsers[targetUserId];
+    if (recipient?.ipAddress != null) {
+      try {
+        final signalMessage = utf8.encode(json.encode(signalData));
+        final result = _discoverySocket?.send(
+          signalMessage,
+          InternetAddress(recipient!.ipAddress!),
+          _discoveryPort,
+        );
+        if (result != null && result > 0) {
+          await logger.info('NetworkService', '📞 Sent ICE candidate via UDP to $targetUserId (${result} bytes)');
+        }
+      } catch (e) {
+        await logger.error('NetworkService', '❌ Failed to send ICE candidate via UDP: $e');
+      }
     }
   }
 

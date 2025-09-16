@@ -44,16 +44,8 @@ class _CallScreenState extends State<CallScreen> {
   }
 
   void _setupCallListeners() {
-    final callProvider = Provider.of<CallProvider>(context, listen: false);
-    
-    // Update local stream
-    if (callProvider.localStream != null) {
-      _localRenderer.srcObject = callProvider.localStream;
-      setState(() {}); // Force rebuild to show video
-    }
-    
-    // Update remote streams
-    _updateRemoteStreams(callProvider.remoteStreams);
+    // Initial setup will be handled in the Consumer widget
+    // This ensures reactive updates when streams change
   }
 
   void _updateRemoteStreams(Map<String, MediaStream> streams) async {
@@ -100,13 +92,16 @@ class _CallScreenState extends State<CallScreen> {
       backgroundColor: Colors.black,
       body: Consumer2<CallProvider, UserProvider>(
         builder: (context, callProvider, userProvider, child) {
-          // Force update streams
+          // CRITICAL: Ensure streams are updated when CallProvider changes
+          if (callProvider.localStream != null && 
+              _localRenderer.srcObject != callProvider.localStream) {
+            // Update local stream immediately
+            _localRenderer.srcObject = callProvider.localStream;
+            debugPrint('🎥 Updated local stream in CallScreen');
+          }
+          
+          // Update remote streams
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (callProvider.localStream != null && 
-                _localRenderer.srcObject != callProvider.localStream) {
-              _localRenderer.srcObject = callProvider.localStream;
-              if (mounted) setState(() {});
-            }
             _updateRemoteStreams(callProvider.remoteStreams);
           });
           
